@@ -557,6 +557,7 @@ impl Agent {
 
         vb_cnt = 1;
         let mut transaction_fail = false;
+        let mut cnt = 0;
         for indx in &keeps {
             let mut okeep = oid_map.idx(*indx).borrow_mut();
             let res = okeep.begin_transaction();
@@ -564,10 +565,12 @@ impl Agent {
                 transaction_fail = true;
                 break;
             }
+            cnt += 1;
         }
         if transaction_fail {
             // Try to reset the transactions, and error out.
-            for indx in &keeps {
+            for i in (0..cnt).rev() {
+                let indx = &keeps[i];
                 let mut okeep = oid_map.idx(*indx).borrow_mut();
                 let _ = okeep.rollback();
             }

@@ -591,6 +591,7 @@ impl OidKeeper for KeepUsmUserTable {
                     return Err(OidErr::WrongType);
                 }
             }
+
             let index = &suffix[2..];
             let s_res = self
                 .table
@@ -607,6 +608,9 @@ impl OidKeeper for KeepUsmUserTable {
             if let VarBindValue::Value(ObjectSyntax::Simple(SimpleSyntax::String(new_value))) =
                 value.clone()
             {
+                if new_value.len() < 2 * user.trunc {
+                    return Err(OidErr::WrongType); // Should be wrong size, but close
+                }
                 self.pending = new_value.clone();
                 self.row_num = s_res.unwrap(); // Checked, Err dealt with above
             }
@@ -622,6 +626,10 @@ impl OidKeeper for KeepUsmUserTable {
     }
 
     fn commit(&mut self, user: &User) -> Result<(), OidErr> {
+        // Defensive check should be caught in set.
+        if self.pending.len() < 2 * user.trunc {
+            return Err(OidErr::WrongType);
+        }
         let rand = &self.pending[0..user.trunc];
         if user.update_password(&self.pending, self.auth_priv).is_err() {
             warn!("Password update failed, who knows whwere you are?");
