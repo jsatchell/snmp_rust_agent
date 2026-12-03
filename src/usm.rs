@@ -13,6 +13,8 @@
 //! * the localized privacy hash in hex
 //!
 //!
+
+use crate::keeper::OidErr;
 use crate::perms::Perm;
 use digest::DynDigest;
 use regex::Regex;
@@ -180,7 +182,7 @@ impl User {
     /// * Sha256, L=32, K=32, data 64 bytes
     /// * Sha384, L=48, K=48, data 96 bytes
     /// * Sha256, L=64, K=64, data 128 bytes
-    pub fn key_change(&self, data: &[u8], auth_priv: bool) -> Vec<u8> {
+    fn key_change(&self, data: &[u8], auth_priv: bool) -> Vec<u8> {
         let mut temp = if auth_priv {
             self.auth_key.borrow().clone()
         } else {
@@ -215,7 +217,10 @@ impl User {
     ///
     /// The user struct has clean changed to false, which triggers the agent to save an updated password
     /// file.
-    pub fn update_password(&self, new_val: &[u8], auth_priv: bool) -> Result<(), Error> {
+    pub fn update_password(&self, new_val: &[u8], auth_priv: bool) -> Result<(), OidErr> {
+        if new_val.len() < 2 * self.trunc {
+            return Err(OidErr::WrongType);
+        }
         let new_key = self.key_change(new_val, auth_priv);
         if auth_priv {
             let mut ak = self.auth_key.borrow_mut();
@@ -727,6 +732,35 @@ mod tests {
         };
         let res = u.update_password(hex_data, true);
         assert!(res.is_ok());
+        /*assert_eq!(
+            *u.auth_key.borrow(),
+            b"\x78\xe2\xdc\xce\x79\xd5\x94\x03\xb5\x8c\x1b\xba\xa5\xbf\xf4\x63\x91\xf1\xcd\x25"
+                .to_vec()
+        );*/
+    }
+    #[test]
+    fn test_long_512passwd_fail() {
+        // No test vectors in RFC
+        let hex_data = b"\x9c\x10\x17\xf4\xfd\x48\x3d\x2d\xe8\xd5\xfa\xdb\xf8\x43\x92\xcb\x06\x45\x70\x51";
+        let p = perms();
+        let u = User {
+            what: WhatHash::Sha512,
+            group: vec![0, 1],
+            perm: p[0].clone(),
+            name: b"test".to_vec(),
+            auth_key: RefCell::new(
+                b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x66\x95\xfe\xbc\x92\x88\xe3\x62\x82\x23\x5f\xc7\x15\x1f\x12\x84\x97\xb3\x8f\x3f"
+                    .to_vec(),
+            ),
+            auth_length: 48,
+            trunc: 64,
+            priv_key: RefCell::new(vec![]),
+            k1: RefCell::new([0; 128].to_vec()),
+            k2: RefCell::new([0; 128].to_vec()),
+            clean: RefCell::new(true),
+        };
+        let res = u.update_password(hex_data, true);
+        assert!(res.is_err());
         /*assert_eq!(
             *u.auth_key.borrow(),
             b"\x78\xe2\xdc\xce\x79\xd5\x94\x03\xb5\x8c\x1b\xba\xa5\xbf\xf4\x63\x91\xf1\xcd\x25"

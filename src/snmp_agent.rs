@@ -363,10 +363,6 @@ impl Agent {
         // which have internal content and access.
         let opt_get: Result<usize, usize> = oid_map.search(&roid);
         let mut oid1 = roid.clone();
-        debug!(
-            "Perm group is {}",
-            String::from_utf8(perm.perm.group_name.clone()).expect("nasty")
-        );
 
         let mut cnt;
         match opt_get {
@@ -536,24 +532,46 @@ impl Agent {
         perm: &FlagPerm,
         user: &usm::User,
     ) -> (u32, u32, i32) {
-        let mut keeps = HashSet::<usize>::new();
+        let mut keepset = HashSet::<usize>::new();
+        let mut keeps = vec![];
         let mut error_status = Pdu::ERROR_STATUS_NO_ERROR;
         let mut error_index = 0;
         let request_id = r.0.request_id;
-        let mut vb_cnt = 0;
+        let mut vb_cnt = 1;
         for vbind in &r.0.variable_bindings {
             let roid = vbind.name.clone();
             let opt_set: Result<usize, usize> = oid_map.search(&roid);
             match opt_set {
-                Err(_) => debug!("Miss gathering handlers"),
+                // If not found give up early.
+                Err(_) => return (Pdu::ERROR_STATUS_NO_SUCH_NAME, vb_cnt, request_id),
                 Ok(indx) => {
-                    keeps.insert(indx);
+                    if !keepset.contains(&indx) {
+                        // If this is new, add to collections
+                        keepset.insert(indx);
+                        keeps.push(indx);
+                    }
+                    vb_cnt += 1;
                 }
             }
         }
+
+        vb_cnt = 1;
+        let mut transaction_fail = false;
         for indx in &keeps {
             let mut okeep = oid_map.idx(*indx).borrow_mut();
-            let _ = okeep.begin_transaction();
+            let res = okeep.begin_transaction();
+            if res.is_err() {
+                transaction_fail = true;
+                break;
+            }
+        }
+        if transaction_fail {
+            // Try to reset the transactions, and error out.
+            for indx in &keeps {
+                let mut okeep = oid_map.idx(*indx).borrow_mut();
+                let _ = okeep.rollback();
+            }
+            return (Pdu::ERROR_STATUS_GEN_ERR, vb_cnt, request_id);
         }
         for vbind in r.0.variable_bindings {
             let roid = vbind.name.clone();
@@ -795,6 +813,12 @@ impl Agent {
         }
         let usp: USMSecurityParameters = r_sp.ok().expect("Errors caught above");
 
+        if flags & 3 == 2 {
+            // Then attempting encryption with no authentication
+            // Give up and ignore packet
+            return (None, None);
+        }
+        // At this point, we know that an encrypted payload will go through authentication
         if !usp.user_name.is_empty() {
             opt_user = users.lookup_user(&usp.user_name);
             if opt_user.is_none() {
@@ -874,6 +898,10 @@ impl Agent {
                 }
             }
             ScopedPduData::EncryptedPdu(enc_octs) => {
+                if flags & 3 != 3 {
+                    // Wrong flags for an encrypted PDU, discard
+                    return (None, None);
+                }
                 let key = &user.priv_key.borrow();
                 let buf2: Vec<u8> = privacy::decrypt(&mut enc_octs.to_vec(), usp.clone(), key);
                 let pdu_decode_res: Result<ScopedPdu, rasn::error::DecodeError> =
