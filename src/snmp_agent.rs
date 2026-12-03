@@ -60,7 +60,7 @@ fn get_increment_boot_cnt() -> isize {
             break;
         }
         retry_counter += 1;
-        sleep(Duration::new(0, retry_counter * 5000)); // 5ms times retry sleep, long enough for other thread to clear off
+        sleep(Duration::new(0, retry_counter * 500000)); // 5ms times retry sleep, long enough for other thread to clear off
         if retry_counter > 20 {
             panic!("Boot count not parsed after 20 retries - probably corrupted file or hardware failure.");
         }
@@ -317,6 +317,7 @@ impl Agent {
                     let okeep = &mut oid_map.idx(which).borrow();
                     let value_res = okeep.get(roid.clone());
                     if let Ok(value) = value_res {
+                        error_index = vb_cnt;
                         vb.push(VarBind {
                             name: roid.clone(),
                             value,
@@ -414,13 +415,28 @@ impl Agent {
                                 vb.push(VarBind { name, value });
                                 return;
                             }
-                            Err(_err) => {
+                            Err(err) => {
                                 // FIXME map errors
                                 parg.error_index = parg.vb_cnt + 1;
-                                parg.error_status = Pdu::ERROR_STATUS_NO_ACCESS;
+                                parg.error_status = match err {
+                                    OidErr::GenErr => Pdu::ERROR_STATUS_GEN_ERR,
+                                    OidErr::OutOfRange => Pdu::ERROR_STATUS_NO_ERROR,
+                                    OidErr::NoAccess => Pdu::ERROR_STATUS_NO_ACCESS,
+                                    OidErr::NoSuchInstance => Pdu::ERROR_STATUS_NO_SUCH_NAME,
+                                    OidErr::NoSuchName => Pdu::ERROR_STATUS_NO_SUCH_NAME,
+                                    _ => Pdu::ERROR_STATUS_GEN_ERR,
+                                };
+                                let val = match err {
+                                    OidErr::GenErr => VarBindValue::Unspecified,
+                                    OidErr::OutOfRange => VarBindValue::EndOfMibView,
+                                    OidErr::NoAccess => VarBindValue::Unspecified,
+                                    OidErr::NoSuchInstance => VarBindValue::NoSuchInstance,
+                                    OidErr::NoSuchName => VarBindValue::NoSuchObject,
+                                    _ => VarBindValue::Unspecified,
+                                };
                                 vb.push(VarBind {
                                     name: oid1.clone(),
-                                    value: VarBindValue::Unspecified,
+                                    value: val,
                                 });
                                 return;
                             }
@@ -502,7 +518,15 @@ impl Agent {
     ///
     /// Current implementation does not return full set of errors.
     ///
-    /// Changes are performed in a transaction.
+    /// Changes are performed in a transaction. If not errors are reported by the keeper
+    /// objects, the transaction is comitted. If an error is reported, rollback is performed.
+    ///
+    /// It is possible for an error to occur during commit or rollback. In the commit case, we
+    /// call rollback for the remaining objects. In the rollback case we carry on and attempt
+    /// rollback on any remaininhg objects. We report CONNIT_FAIL or UNDO_FAIL.
+    ///
+    /// This is consistent with the RFC, and leaves the detail of further error recovery to the
+    /// manager.
     ///
     fn set(
         &self,
@@ -603,11 +627,10 @@ impl Agent {
                 let cres = keep.commit(user);
                 if cres.is_err() {
                     error_status = Pdu::ERROR_STATUS_COMMIT_FAILED;
-                    break;
                 }
             } else {
                 let rres = keep.rollback();
-                if rres.is_err() {
+                if rres.is_err() && error_status != Pdu::ERROR_STATUS_COMMIT_FAILED {
                     error_status = Pdu::ERROR_STATUS_UNDO_FAILED;
                 }
             }
@@ -891,14 +914,29 @@ impl Agent {
     ///
     /// This can be populated in any order, as it is sorted on the context names, then Oids before the loop starts.
     ///
-    pub fn loop_forever<'a>(&mut self, context_map: &'a mut ContextMap, users: &'a usm::Users) {
+    pub fn loop_forever<'a>(
+        &mut self,
+        context_map: &'a mut ContextMap,
+        users: &'a usm::Users,
+        endit: u8,
+    ) {
         let mut buf = [0; 65100];
+        let mut cnt = 0u8;
+
         // Sort by oid, the lookups use binary search.
         context_map.sort();
         loop {
             let recv_res = self.socket.recv_from(&mut buf);
+
             // If the socket read fails, there is nothing much we can do.
             if recv_res.is_err() {
+                warn!("Receive err");
+                if endit > 0 {
+                    cnt += 1;
+                    if cnt >= endit {
+                        break;
+                    }
+                }
                 continue;
             }
 
@@ -912,6 +950,12 @@ impl Agent {
             // In theory, should send decode error in a report, but manager must be broken!
             if decode_res.is_err() {
                 self.decode_error_cnt += 1;
+                if endit > 0 {
+                    cnt += 1;
+                    if cnt >= endit {
+                        break;
+                    }
+                }
                 continue;
             }
 
@@ -926,7 +970,14 @@ impl Agent {
                     error!("Error saving passwpord file, changes may not be persistent and file might be corrupted");
                 }
             }
+            if endit > 0 {
+                cnt += 1;
+                if cnt >= endit {
+                    break;
+                }
+            }
         }
+        warn!("Exited socket loop");
     }
 
     fn set_auth(&self, message: &mut Message, usr: &usm::User) -> Vec<u8> {
@@ -1027,6 +1078,7 @@ mod tests {
     use crate::keeper::{Access, OType, OidKeeper};
     use crate::oidmap;
     use crate::perms::{Perm, Rule};
+    use crate::scalar::ScalarMemOid;
     use crate::table::TableMemOid;
     use crate::usm::User;
     use crate::utils::*;
@@ -1102,8 +1154,19 @@ mod tests {
         GetBulkRequest(pdu)
     }
 
+    const ARC1: [u32; 2] = [1, 5];
     const ARC2: [u32; 2] = [1, 6];
     const ARC3: [u32; 2] = [1, 7];
+
+    fn scal_fixture() -> Box<dyn OidKeeper> {
+        let s42 = simple_from_int(42);
+        let scal = Box::new(ScalarMemOid::new(
+            s42.clone(),
+            OType::Integer,
+            Access::ReadWrite,
+        ));
+        scal
+    }
 
     fn tab_fixture() -> Box<dyn OidKeeper> {
         let oid2: ObjectIdentifier = ObjectIdentifier::new(&ARC2).unwrap(); // Checked #[test]
@@ -1135,7 +1198,10 @@ mod tests {
     fn make_oid_map() -> OidMap {
         let mut om = oidmap::OidMap::new();
         let tab = tab_fixture();
+        let scal = scal_fixture();
+        let oid1 = ObjectIdentifier::new(&ARC1).unwrap(); // Checked #[test]
         let oid = ObjectIdentifier::new(&ARC2).unwrap(); // Checked #[test]
+        om.push(oid1, scal);
         om.push(oid, tab);
         om
     }
@@ -1183,6 +1249,104 @@ mod tests {
         u
     }
 
+    #[derive(PartialEq, Eq)]
+    struct TestMemOid {
+        operr: OidErr,
+    }
+
+    impl TestMemOid {
+        fn new(operr: OidErr) -> Self {
+            TestMemOid { operr }
+        }
+    }
+
+    impl OidKeeper for TestMemOid {
+        fn is_scalar(&self, _oid: ObjectIdentifier) -> bool {
+            true
+        }
+        fn get(&self, _oid: ObjectIdentifier) -> Result<VarBindValue, OidErr> {
+            Err(self.operr)
+        }
+        fn get_next(&self, _oid: ObjectIdentifier) -> Result<VarBind, OidErr> {
+            Err(self.operr)
+        }
+        fn access(&self, _oid: ObjectIdentifier) -> Access {
+            Access::ReadWrite
+        }
+        fn set(
+            &mut self,
+            _oid: ObjectIdentifier,
+            _value: VarBindValue,
+            _user: &User,
+            _ref_tables: Vec<Box<dyn OidKeeper>>,
+        ) -> Result<VarBindValue, OidErr> {
+            Err(self.operr)
+        }
+        fn begin_transaction(&mut self) -> Result<(), OidErr> {
+            Ok(())
+        }
+        fn commit(&mut self, _user: &User) -> Result<(), OidErr> {
+            Ok(())
+        }
+        fn rollback(&mut self) -> Result<(), OidErr> {
+            Ok(())
+        }
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct TestTab {
+        operr: OidErr,
+    }
+
+    impl TestTab {
+        fn new(operr: OidErr) -> Self {
+            TestTab { operr }
+        }
+    }
+
+    impl OidKeeper for TestTab {
+        fn is_scalar(&self, _oid: ObjectIdentifier) -> bool {
+            false
+        }
+        fn get(&self, _oid: ObjectIdentifier) -> Result<VarBindValue, OidErr> {
+            Err(self.operr)
+        }
+        fn get_next(&self, _oid: ObjectIdentifier) -> Result<VarBind, OidErr> {
+            Err(self.operr)
+        }
+        fn access(&self, _oid: ObjectIdentifier) -> Access {
+            Access::ReadCreate
+        }
+        fn set(
+            &mut self,
+            _oid: ObjectIdentifier,
+            _value: VarBindValue,
+            _user: &User,
+            _ref_tables: Vec<Box<dyn OidKeeper>>,
+        ) -> Result<VarBindValue, OidErr> {
+            Err(self.operr)
+        }
+        fn begin_transaction(&mut self) -> Result<(), OidErr> {
+            Ok(())
+        }
+        fn commit(&mut self, _user: &User) -> Result<(), OidErr> {
+            Ok(())
+        }
+        fn rollback(&mut self) -> Result<(), OidErr> {
+            Ok(())
+        }
+    }
+
+    fn make_oid_map2(e: OidErr) -> OidMap {
+        let mut om = oidmap::OidMap::new();
+        let scal = Box::new(TestMemOid::new(e));
+        let tab = Box::new(TestTab::new(e));
+        let oid = ObjectIdentifier::new(&ARC2).unwrap(); // Checked #[test]
+        let oid2 = ObjectIdentifier::new(&ARC3).unwrap(); // Checked #[test]
+        om.push(oid, scal);
+        om.push(oid2, tab);
+        om
+    }
     #[test]
     fn test_get() {
         let agent = make_agent("3161");
@@ -1200,6 +1364,13 @@ mod tests {
         assert_eq!(status, Pdu::ERROR_STATUS_NO_SUCH_NAME);
         assert_eq!(vb.len(), 1);
         vb.clear();
+        let gp = get_pdu(&ARC1);
+        let (status, idx, r_id) = agent.get(&mut oid_map, gp, &mut vb, &fperm);
+        assert_eq!(r_id, 1);
+        assert_eq!(idx, 2);
+        assert_eq!(status, Pdu::ERROR_STATUS_NO_ERROR);
+        assert_eq!(vb.len(), 1);
+        vb.clear();
         let gp = get_pdu(&[1, 7, 1, 3, 4]);
         let (status, idx, r_id) = agent.get(&mut oid_map, gp, &mut vb, &fperm);
         assert_eq!(r_id, 1);
@@ -1210,7 +1381,7 @@ mod tests {
         let gp = get_pdu(&[1, 6, 1, 2, 3, 120, 121, 122, 5]);
         let (status, idx, r_id) = agent.get(&mut oid_map, gp, &mut vb, &fperm);
         assert_eq!(r_id, 1);
-        assert_eq!(idx, 0);
+        assert_eq!(idx, 2);
         assert_eq!(status, Pdu::ERROR_STATUS_NO_ERROR);
         assert_eq!(vb.len(), 1);
         assert_eq!(vb[0].value, VarBindValue::Value(simple_from_int(5)));
@@ -1227,7 +1398,7 @@ mod tests {
     #[test]
     fn test_get_next() {
         let agent = make_agent("3162");
-        let gp = get_next_pdu(&ARC2);
+        let gp = get_next_pdu(&ARC1);
         let mut vb: Vec<VarBind> = vec![];
         let mut oid_map = make_oid_map();
         let perm = &perms()[0];
@@ -1255,6 +1426,89 @@ mod tests {
         assert_eq!(status, Pdu::ERROR_STATUS_NO_ERROR);
         assert_eq!(vb.len(), 1);
         assert_eq!(vb[0].value, VarBindValue::Value(simple_from_str(b"abc")));
+        vb.clear();
+        // Off front case
+        let gp = get_next_pdu(&[1, 3, 1]);
+        let (status, idx, r_id) = agent.getnext(&mut oid_map, gp, &mut vb, &fperm);
+        assert_eq!(r_id, 1);
+        assert_eq!(idx, 0);
+        assert_eq!(status, Pdu::ERROR_STATUS_NO_ERROR);
+        assert_eq!(vb.len(), 1);
+        assert_eq!(vb[0].value, VarBindValue::Value(simple_from_int(42)));
+        vb.clear();
+        // Off the end case
+        let gp = get_next_pdu(&[1, 8, 1]);
+        let (status, idx, r_id) = agent.getnext(&mut oid_map, gp, &mut vb, &fperm);
+        assert_eq!(r_id, 1);
+        assert_eq!(idx, 0);
+        assert_eq!(status, Pdu::ERROR_STATUS_NO_ERROR);
+        assert_eq!(vb.len(), 1);
+        assert_eq!(vb[0].value, VarBindValue::EndOfMibView);
+    }
+
+    #[test]
+    fn test_get_next_err() {
+        let agent = make_agent("3159");
+        let mut vb: Vec<VarBind> = vec![];
+        let perm = &perms()[0];
+        let context = [];
+        let fperm = FlagPerm::new(3, &context, perm);
+        let mut oid_map = make_oid_map2(OidErr::NoSuchName);
+        let gp1 = get_next_pdu(&ARC1);
+        let gp2 = get_next_pdu(&ARC2);
+        for gp in [gp1.clone(), gp2.clone()] {
+            let (status, idx, r_id) = agent.getnext(&mut oid_map, gp, &mut vb, &fperm);
+            assert_eq!(r_id, 1);
+            assert_eq!(idx, 1);
+            assert_eq!(status, Pdu::ERROR_STATUS_NO_SUCH_NAME);
+            assert_eq!(vb.len(), 1);
+            vb.clear();
+        }
+        oid_map = make_oid_map2(OidErr::GenErr);
+        for gp in [gp1.clone(), gp2.clone()] {
+            let (status, idx, r_id) = agent.getnext(&mut oid_map, gp, &mut vb, &fperm);
+            assert_eq!(r_id, 1);
+            assert_eq!(idx, 1);
+            assert_eq!(status, Pdu::ERROR_STATUS_GEN_ERR);
+            assert_eq!(vb.len(), 1);
+            vb.clear();
+        }
+        oid_map = make_oid_map2(OidErr::NoAccess);
+        for gp in [gp1.clone(), gp2.clone()] {
+            let (status, idx, r_id) = agent.getnext(&mut oid_map, gp, &mut vb, &fperm);
+            assert_eq!(r_id, 1);
+            assert_eq!(idx, 1);
+            assert_eq!(status, Pdu::ERROR_STATUS_NO_ACCESS);
+            assert_eq!(vb.len(), 1);
+            vb.clear();
+        }
+        oid_map = make_oid_map2(OidErr::NoSuchInstance);
+        for gp in [gp1.clone(), gp2.clone()] {
+            let (status, idx, r_id) = agent.getnext(&mut oid_map, gp, &mut vb, &fperm);
+            assert_eq!(r_id, 1);
+            assert_eq!(idx, 1);
+            assert_eq!(status, Pdu::ERROR_STATUS_NO_SUCH_NAME);
+            assert_eq!(vb.len(), 1);
+            vb.clear();
+        }
+        oid_map = make_oid_map2(OidErr::OutOfRange);
+        for gp in [gp1.clone(), gp2.clone()] {
+            let (status, idx, r_id) = agent.getnext(&mut oid_map, gp, &mut vb, &fperm);
+            assert_eq!(r_id, 1);
+            assert_eq!(idx, 0);
+            assert_eq!(status, Pdu::ERROR_STATUS_NO_ERROR);
+            assert_eq!(vb.len(), 1);
+            vb.clear();
+        }
+        oid_map = make_oid_map2(OidErr::CommitFail);
+        for gp in [gp1.clone(), gp2.clone()] {
+            let (status, idx, r_id) = agent.getnext(&mut oid_map, gp, &mut vb, &fperm);
+            assert_eq!(r_id, 1);
+            assert_eq!(idx, 1);
+            assert_eq!(status, Pdu::ERROR_STATUS_GEN_ERR);
+            assert_eq!(vb.len(), 1);
+            vb.clear();
+        }
     }
 
     #[test]
@@ -1277,8 +1531,35 @@ mod tests {
         let gp = get_pdu(&[1, 6, 1, 2, 3, 120, 121, 122, 5]);
         let (status, idx, r_id) = agent.get(&mut oid_map, gp, &mut vb, &fperm);
         assert_eq!(r_id, 1);
-        assert_eq!(idx, 0);
+        assert_eq!(idx, 2);
         assert_eq!(status, Pdu::ERROR_STATUS_NO_ERROR);
+        assert_eq!(vb.len(), 1);
+        // assert_eq!(vb[0].value, VarBindValue::Value(simple_from_int(4)));
+    }
+
+    #[test]
+    fn test_set_err() {
+        let agent = make_agent("3158");
+        let sp = set_pdu(&[1, 6, 1, 3, 3, 120, 121, 122, 5], simple_from_int(4));
+        let mut vb: Vec<VarBind> = vec![];
+        let e = OidErr::WrongType;
+        let mut oid_map = make_oid_map2(e);
+        let perm = &perms()[0];
+        let context = [];
+        let fperm = FlagPerm::new(3, &context, perm);
+        let pv = perms();
+        let user = user_fixture(&pv);
+        let (status, idx, r_id) = agent.set(&mut oid_map, sp, &mut vb, &fperm, &user);
+        assert_eq!(r_id, 1);
+        assert_eq!(idx, 0);
+        assert_eq!(status, Pdu::ERROR_STATUS_WRONG_TYPE);
+        assert_eq!(vb.len(), 1);
+        vb.clear();
+        let gp = get_pdu(&[1, 6, 1, 2, 3, 120, 121, 122, 5]);
+        let (status, idx, r_id) = agent.get(&mut oid_map, gp, &mut vb, &fperm);
+        assert_eq!(r_id, 1);
+        assert_eq!(idx, 2);
+        assert_eq!(status, Pdu::ERROR_STATUS_NO_SUCH_NAME);
         assert_eq!(vb.len(), 1);
         // assert_eq!(vb[0].value, VarBindValue::Value(simple_from_int(4)));
     }
@@ -1286,7 +1567,7 @@ mod tests {
     #[test]
     fn test_bulk() {
         let agent = make_agent("3164");
-        let gp = get_bulk_pdu(&ARC2);
+        let gp = get_bulk_pdu(&ARC1);
         let mut vb: Vec<VarBind> = vec![];
         let mut oid_map = make_oid_map();
         let perm = &perms()[0];
@@ -1432,12 +1713,42 @@ mod tests {
             assert_eq!(message.version, Integer::from(3));
         }
     }
-
+    #[test]
+    fn test_do_scoped_pdu_get_bulk_limit() {
+        let pv = perms();
+        let user = user_fixture(&pv);
+        let mut agent = make_agent("3169");
+        agent.bulk_limit = 2;
+        let message_id = Integer::from(213);
+        let zb = OctetString::from_static(b"");
+        let gp = get_bulk_pdu(&ARC2);
+        let eid = static_engine_id(1, b"besttest");
+        let scoped_pdu = ScopedPdu {
+            engine_id: eid.clone(),
+            name: zb.clone(),
+            data: Pdus::GetBulkRequest(gp),
+        };
+        let mut oid_map = make_oid_map();
+        let opt_resp = agent.do_scoped_pdu(2u8, &user, &scoped_pdu, &mut oid_map);
+        assert!(opt_resp.is_some());
+        if let Some(resp) = opt_resp {
+            let usp: USMSecurityParameters = USMSecurityParameters {
+                authoritative_engine_id: eid,
+                authoritative_engine_boots: Integer::from(7),
+                authoritative_engine_time: Integer::from(8),
+                user_name: zb.clone(),
+                authentication_parameters: zb.clone(),
+                privacy_parameters: zb,
+            };
+            let message = agent.prepare_back(message_id, resp, &user, usp, false);
+            assert_eq!(message.version, Integer::from(3));
+        }
+    }
     #[test]
     fn test_do_scoped_pdu_set() {
         let pv = perms();
         let user = user_fixture(&pv);
-        let agent = make_agent("3169");
+        let agent = make_agent("3170");
         let zb = OctetString::from_static(b"");
 
         let gp = set_pdu(&ARC2, simple_from_int(4));
@@ -1460,7 +1771,7 @@ mod tests {
     fn test_do_scoped_pdu_set_wrong() {
         let pv = perms();
         let user = user_fixture(&pv);
-        let agent = make_agent("3170");
+        let agent = make_agent("3171");
         let zb = OctetString::from_static(b"");
 
         let gp = set_pdu(&ARC3, simple_from_int(4));
@@ -1480,7 +1791,7 @@ mod tests {
 
     #[test]
     fn test_reports() {
-        let agent = make_agent("3171");
+        let agent = make_agent("3172");
         let id_message = agent.id_response(7, Integer::from(8));
         assert_eq!(id_message.version, Integer::from(3));
         let auth_message = agent.auth_failure(8, Integer::from(9));
@@ -1491,7 +1802,7 @@ mod tests {
 
     #[test]
     fn test_wrong_and_good_auth() {
-        let mut agent = make_agent("3172");
+        let mut agent = make_agent("3173");
         let pv = perms();
         let user = user_fixture(&pv);
         let zb = OctetString::from_static(b"");
@@ -1538,7 +1849,7 @@ mod tests {
     #[test]
     fn test_process_message() {
         // Happy case of processing message
-        let mut agent = make_agent("3173");
+        let mut agent = make_agent("3174");
         let pv = perms();
         let users = users_fixture(&pv);
 
@@ -1584,7 +1895,7 @@ mod tests {
     fn test_process_encrypted_message() {
         // This test is an internal round trip - just checks that our encryption and authentication
         // are consistent on way in and way out.
-        let mut agent = make_agent("3174");
+        let mut agent = make_agent("3175");
         let pv = perms();
         let users = users_fixture(&pv);
         let user = &users.users[0];
@@ -1644,7 +1955,7 @@ mod tests {
     #[test]
     fn test_process_message_bad_crypto() {
         // should take an error path.
-        let mut agent = make_agent("3175");
+        let mut agent = make_agent("3176");
         let pv = perms();
         let users = users_fixture(&pv);
         let user = &users.users[0];
@@ -1696,7 +2007,7 @@ mod tests {
 
     #[test]
     fn test_process_message_no_user() {
-        let mut agent = make_agent("3176");
+        let mut agent = make_agent("3177");
         let pv = perms();
         let users = users_fixture(&pv);
         let zb = OctetString::from_static(b"");
@@ -1739,7 +2050,7 @@ mod tests {
 
     #[test]
     fn test_process_message_no_engine_id() {
-        let mut agent = make_agent("3177");
+        let mut agent = make_agent("3178");
         let pv = perms();
         let users = users_fixture(&pv);
         let zb = OctetString::from_static(b"");
@@ -1785,7 +2096,7 @@ mod tests {
 
     #[test]
     fn test_notifier_start_stop() {
-        let mut agent = make_agent("3178");
+        let mut agent = make_agent("3179");
         let zero_dot_zero = ObjectIdentifier::new(&[0, 0]).unwrap(); //Checked, valid arc
         let end_it = notifier::Notification {
             name: zero_dot_zero,

@@ -34,30 +34,28 @@ fn make_iv(usp: USMSecurityParameters) -> Option<[u8; 16]> {
 /// Decrypt the data
 pub fn decrypt(data: &mut [u8], usp: USMSecurityParameters, pkey: &[u8]) -> Vec<u8> {
     let ivopt = make_iv(usp.clone());
-    if ivopt.is_none() {
-        vec![]
-    } else {
-        let iv = ivopt.unwrap();
+    if let Some(iv) = ivopt {
         let key: &[u8] = &pkey[0..16];
         Aes128CfbDec::new_from_slices(key, &iv)
             .unwrap() // Checked, length is valid
             .decrypt(data);
         data.to_vec()
+    } else {
+        vec![]
     }
 }
 
 /// Encrypt the data
 pub fn encrypt(data: &mut [u8], usp: USMSecurityParameters, pkey: &[u8]) -> Vec<u8> {
     let ivopt = make_iv(usp);
-    if ivopt.is_none() {
-        vec![]
-    } else {
-        let iv = ivopt.unwrap();
+    if let Some(iv) = ivopt {
         let key: &[u8] = &pkey[0..16];
         Aes128CfbEnc::new_from_slices(key, &iv)
             .unwrap() // Checked, length is valid
             .encrypt(data);
         data.to_vec()
+    } else {
+        vec![]
     }
 }
 
@@ -79,10 +77,28 @@ mod tests {
             privacy_parameters: OctetString::from_static(&[0u8; 8]),
         }
     }
+
+    fn usp_short() -> USMSecurityParameters {
+        USMSecurityParameters {
+            authoritative_engine_id: OctetString::from_static(b""),
+            authoritative_engine_boots: Integer::from(0),
+            authoritative_engine_time: Integer::from(0),
+            user_name: OctetString::from_static(b""),
+            authentication_parameters: OctetString::from_static(&[0u8; 8]),
+            privacy_parameters: OctetString::from_static(&[0u8; 2]),
+        }
+    }
+
     #[test]
     fn test_iv() {
         let iv = make_iv(usp0());
         assert_eq!(iv, Some([0u8; 16]));
+    }
+
+    #[test]
+    fn test_iv_shprt() {
+        let iv = make_iv(usp_short());
+        assert!(iv.is_none());
     }
 
     #[test]
@@ -93,5 +109,16 @@ mod tests {
         let mut black = encrypt(&mut data, usp.clone(), &pkey);
         let answer = decrypt(&mut black, usp.clone(), &pkey);
         assert_eq!(answer, b"red".to_vec());
+    }
+
+    #[test]
+    fn test_short() {
+        let usp = usp_short();
+        let pkey = [0u8; 16];
+        let mut data = b"red".to_vec();
+        let black = encrypt(&mut data, usp.clone(), &pkey);
+        assert!(black.is_empty());
+        let blue = decrypt(&mut data, usp, &pkey);
+        assert!(blue.is_empty());
     }
 }

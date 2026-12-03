@@ -51,6 +51,6 @@ fn main() -> std::io::Result<()> {
     // Some of the handlers use values from the config, users or the agent itself
     handlers::load_stubs(&mut oid_map, &conf, &agent, &users, &mut comp);
     context_map.insert(b"", &mut oid_map);
-    agent.loop_forever(&mut context_map, &users);
+    agent.loop_forever(&mut context_map, &users, 0);
     Ok(())
 }
