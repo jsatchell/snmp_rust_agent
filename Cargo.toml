@@ -35,4 +35,4 @@ toml = "1.2.3"
 
 [dev-dependencies]
 test-log = { version = "0.2.18", features = ["trace", "color"] }
-tracing = "0.1.41"
+tracing = "0.1.44"
