@@ -1,4 +1,4 @@
-use aes::cipher::{AsyncStreamCipher, KeyIvInit};
+use aes::cipher::KeyIvInit;
 use rasn::types::IntegerType;
 use rasn_snmp::v3::USMSecurityParameters;
 
