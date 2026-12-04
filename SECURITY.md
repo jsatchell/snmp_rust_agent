@@ -18,7 +18,7 @@ Until the project reaches version 1.0, only the most recent version released on 
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.3.0   | :white_check_mark: |
+| 0.5.0   | :white_check_mark: |
 
 ## Reporting a Vulnerability
 

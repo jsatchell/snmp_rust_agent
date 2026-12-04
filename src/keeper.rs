@@ -110,11 +110,23 @@ pub trait OidKeeper {
         vec![]
     }
 
-    /// Start a set transaction
+    /// Start a set transaction.
+    /// 
+    /// If we know that at set operation can never succeed, for example if the
+    /// entity is not writable, or resources are not available, return an error.
+    /// 
+    /// This will terminate the transaction early, without set being called on
+    /// any entities.
     fn begin_transaction(&mut self) -> Result<(), OidErr>;
 
-    /// Set a value, if permitted
+    /// Set a value as pending, if permitted
     /// Transaction must be active!
+    /// 
+    /// If you return an error, the transaction will be rolled back. 
+    /// 
+    /// If possible, try to make sure that commit will succeed if called, but rollback
+    /// will return the entity to its initial state. This may involve allocating resources
+    /// and perhaps even writing to them, ready for an atomic change later.
     fn set(
         &mut self,
         oid: ObjectIdentifier,
@@ -123,10 +135,17 @@ pub trait OidKeeper {
         ref_tables: Vec<Box<dyn OidKeeper>>,
     ) -> Result<VarBindValue, OidErr>;
 
-    /// Commit the transaction
+    /// Commit the transaction. 
+    /// 
+    /// Errors here are unfortunate but possible, for example hardware might fail.
+    /// 
+    /// If an error is detected, please try to clean up shut the transaction down. Rollback
+    /// will not be called.
     fn commit(&mut self, user: &User) -> Result<(), OidErr>;
 
-    /// Rollback the transaction
+    /// Rollback the transaction. 
+    /// 
+    /// This can happen straight after begin_transaction() or after set().
     fn rollback(&mut self) -> Result<(), OidErr>;
 
     /// Is table empty? Always return false for scalars in default impl

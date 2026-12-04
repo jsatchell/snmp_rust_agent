@@ -831,4 +831,11 @@ mod tests {
         assert!(sav_res.is_ok());
         // FIXME check file contents
     }
+
+    #[test]
+    fn test_bad_str() {
+        let perms = perms();
+        let u = User::from_str("wont match regex at all", &perms);
+        assert!(u.is_err());
+    }
 }
